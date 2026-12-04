@@ -1,0 +1,6 @@
+# Ignore all .npz files in every subfolder
+*.npz
+
+# Optional: common Python / Jupyter clutter
+__pycache__/
+.ipynb_checkpoints/
