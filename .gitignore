@@ -1,5 +1,7 @@
 # Ignore all .npz files in every subfolder
 *.npz
+*.lnk
+*.pdf
 
 # Optional: common Python / Jupyter clutter
 __pycache__/
