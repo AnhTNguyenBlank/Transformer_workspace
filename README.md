@@ -455,7 +455,7 @@ Here $K - 1$ mutually independent persistent ($\rho = 0.95$) distractors dilute 
 
 # 6. Experiments
 
-## Question: In the duplicate and independent cases, can the bundled and identity attention matrix beat the standard one?
+## 6.1 Question: In the duplicate and independent cases, can the bundled and identity attention matrix beat the standard one?
 
 ### Experiment Grid
 
@@ -515,7 +515,7 @@ Learning-rate decay matters at large $n$: without it, Adam's noise floor can mak
 
 ---
 
-## Question: Under a shared-latent-factor dependence structure, when is uniform cross-channel pooling (`Chronos_2_pooling`) safe—and able to beat standard learned softmax attention (`Chronos_2_standard`)—as covariate count $N$ grows across symmetric same-sign versus opposite-sign loading regimes?
+## 6.2 Question: Under a shared-latent-factor dependence structure, when is uniform cross-channel pooling (`Chronos_2_pooling`) safe—and able to beat standard learned softmax attention (`Chronos_2_standard`)—as covariate count $N$ grows across symmetric same-sign versus opposite-sign loading regimes?
 
 ### Experiment Grid
 
@@ -577,3 +577,71 @@ Learning-rate decay matters at large $n$: without it, Adam's noise floor can mak
 * Even when there is a sign-mismatch, then pooling hurts.
 
 ![Q3 Summary Grid](results_chronos_Q3/summary_Q3_grid.png)
+
+## 6.3 Question: Under a stationary $\mathrm{VAR}(p)$ DGP with Q3-style same-sign versus opposite-sign coupling, how do uniform cross-channel pooling (`Chronos_2_pooling`) and standard learned softmax attention (`Chronos_2_standard`) compare against a well-specified multivariate linear OLS estimator (`linear`) as covariate count $N$ and sample size $n$ grow?
+
+### Experiment Grid
+
+|**Factor**|**Values**|
+|---|---|
+|**Data regime (`case`)**|`dependent` ($\mathrm{VAR}(p)$ via `Data_Generator_chronos_VAR`; parameters $N$, `lam`, `lambda_mode`, `neg_frac`)|
+|**AR type (`ar_type`)**|`R2` (base lag coefficients $\rho_{1:p}$, $p = 5$)|
+|**Sign / loading regime (`lambda_mode`)**|`same` (all $+1$); `balanced` ($50\%\, +1 / 50\%\, -1$); `imbalanced` ($80\%\, +1 / 20\%\, -1$, `neg_frac` $= 0.2$)|
+|**Coupling magnitude (`lam`)**|$\lambda = 0.75$|
+|**Covariate count ($N$)**|$N \in \{10, 50\}$ (even and divisible by $5$ for exact `balanced` and `imbalanced` splits)|
+|**Window / patching**|Lookback $T = 20$, patch length $L_p = 5$ ($P = T / L_p = 4$), horizon $S = 3$|
+|**Data seed**|`12345`, `56789`, `12`|
+|**Init seed**|`0`, `1`, `2` (`Chronos_2_*`); `0` (`linear`, deterministic)|
+|**Series length** $n$|`5,000`; `10,000`; `50,000`|
+|**Model**|`Chronos_2_standard`, `Chronos_2_pooling`, `linear`|
+|**Model configs**|`1` block; `1` / `3` attention heads (`Chronos_2_*`); `n_blocks = 0`, `n_heads = 0` (`linear`)|
+
+### Data (`Data_Generator_chronos_VAR`)
+
+- **Process:** Stationary $N$-dimensional $\mathrm{VAR}(p)$ series $x_t = \sum_{\ell=1}^{p} A_\ell x_{t-\ell} + \varepsilon_t$ with burn-in `2,000`, innovation scale $\sigma = 1.0$, and lag order fixed at $p = 5$ (kept separate from lookback $T = 20$).
+    
+- **Lag matrices:** $A_\ell = \rho_\ell \left((1 - \lambda^2) I_N + \frac{\lambda^2}{N} s s^\top\right)$ for $\ell = 1, \dots, p$, where $\rho_{1:p}$ are the stationary `R2` coefficients and $s \in \{+1, -1\}^N$ is the channel sign vector (preserving `R2` stationarity with companion spectral radius $< 1$).
+    
+- **Correlated innovations:** $\varepsilon_t = u_t \boldsymbol{\lambda} + \sqrt{1 - \boldsymbol{\lambda}^2} \odot e_t$, where $\boldsymbol{\lambda} = \lambda s$, $u_t \sim \mathcal{N}(0, \sigma^2)$, and $e_t \sim \mathcal{N}(0, \sigma^2 I_N)$, yielding $\Sigma_\varepsilon = \sigma^2\left(\boldsymbol{\lambda}\boldsymbol{\lambda}^\top + \mathrm{diag}(1 - \boldsymbol{\lambda}^2)\right)$.
+    
+- **Sign regimes (`lambda_mode`, $\lambda = 0.75$):**
+    
+    - **`same`:** $s_j = +1$ for all $j$ ($M \in \{0, 1\}^{N \times 1}$). Cross-channel lag effects are uniform and positive, favoring mean pooling.
+        
+    - **`balanced`:** $N/2$ channels with $+1$ and $N/2$ with $-1$ ($M \in \{0, 1\}^{N \times 2}$). Opposite-sign channels cancel under uniform pooling.
+        
+    - **`imbalanced`:** $(1 - \text{neg\_frac}) N$ channels with $+1$ and $\text{neg\_frac}\cdot N$ with $-1$ ($M \in \{0, 1\}^{N \times 2}$). Tests sign-mismatch bias on the minority channels.
+        
+- **Split:** Chronological split—80% train, 20% test (separated by embargo $T + S + 1$); the last 10% of train is used as validation for `Chronos_2_*`, while `linear` fits on the full training split.
+    
+- **Input / Target shapes:** $X \in \mathbb{R}^{T \times N}$, $Y \in \mathbb{R}^{S \times N}$ (`float32`). Non-overlapping patching ($T \to P \times L_p$) is performed inside `Chronos_2_rep.call()`.
+    
+
+### Models (`Chronos_2_rep` & `linear`)
+
+- **Chronos-2 backbone:** `n_blocks = 1` block of `[TimeAttention_Layer -> GrpAttention_Layer]` with `h` $\in \{1, 3\}$ heads per layer, no embeddings, no positional encoding, no FFN, and no future masking, followed by a shared per-variate linear head $W_S \in \mathbb{R}^{T \times S}$.
+    
+    - `Chronos_2_standard`: $N \times N$ learned softmax group attention (`grp_mode='standard'`).
+        
+    - `Chronos_2_pooling`: $A_{\text{grp}} = \frac{1}{N}\mathbf{1}_N \mathbf{1}_N^\top$ uniform cross-variate mean pooling (`grp_mode='pooling'`).
+        
+- **`linear` (Multivariate OLS):** Direct multi-horizon linear regression with intercept, flattening $X \in \mathbb{R}^{T \times N} \to \mathbb{R}^{TN}$ and $Y \in \mathbb{R}^{S \times N} \to \mathbb{R}^{SN}$ and solving $\hat{W} = \arg\min_W \Vert{}[1, X_{\text{tr}}] W - Y_{\text{tr}}\Vert{}_F^2$ in `float64` via `np.linalg.lstsq` (`n_params` $= (TN + 1) \cdot SN$).
+    
+
+### Training
+
+|**Setting**|**Value**|
+|---|---|
+|**Loss**|MSE|
+|**Dropout**|`0` (`Chronos_2_*`)|
+|**LayerNorm**|`off` (`use_norm=False`)|
+|$d_k = d_v$|`64` (`Chronos_2_*`)|
+|**Optimizer (`Chronos_2_*`)**|Adam, learning rate $5 \times 10^{-3}$|
+|**Solver (`linear`)**|Closed-form OLS via `np.linalg.lstsq` (`epochs_run = 1`, CPU-only, `gpu_peak_mb = 0.0`)|
+|**Batch size**|$\min(1024, \max(32, n/25))$|
+|**Learning-rate decay**|`ReduceLROnPlateau`, factor `0.5`, patience `5`, min $10^{-5}$|
+|**Early stopping**|patience `15`, restore best weights (`min_delta = 1e-8`)|
+|**Max epochs**|`500`|
+|**Speed**|`steps_per_execution=32`, `jit_compile=True`|
+
+Because the DGP is a finite-order $\mathrm{VAR}(p)$ with $p = 5 \le T = 20$, `linear` is well-specified and asymptotically achieves the Bayes-optimal MSE floor as $n \to \infty$, while its $(TN + 1)SN$ parameter count exposes finite-sample variance at large $N$ and small $n$ (e.g., $N = 50, n = 5{,}000$). Logging `mse_pos` and `mse_neg` separately alongside `mse_all` preserves the Q3 diagnostic for sign-mismatch penalties in the `balanced` and `imbalanced` regimes.
