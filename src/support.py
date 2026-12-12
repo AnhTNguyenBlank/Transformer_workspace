@@ -571,3 +571,134 @@ class Data_Generator_chronos(Data_Generator):
         X_test,  Y_test  = X[embargo + split:], Y[embargo + split:]
 
         return X_train, Y_train, X_test, Y_test
+
+class Data_Generator_chronos_VAR(Data_Generator):
+    '''
+    Multivariate VAR(p) extension of Data_Generator for Chronos-2 experiments,
+    preserving Q3's same / balanced / imbalanced sign structure and R2 AR(p) dynamics:
+
+      x_t = sum_{l=1..p} A_l x_{t-l} + eps_t
+      A_l = rho_l * ((1 - lam^2) * I_N + (lam^2 / N) * s s^T)
+      eps_t = u_t * lambdas + sqrt(1 - lambdas^2) * e_t
+
+    where s_j in {+1, -1} is determined by lambda_mode and lambdas = lam * s.
+    '''
+    def __init__(self, initial_rho, T, S, n, burn_in, sigma, train_size,
+                 N, lam=0.75, lambda_mode='same', neg_frac=0.2,
+                 seed=0, p=5, scale=0.95, initial_A=None):
+        super().__init__(initial_rho, T, S, n, burn_in, sigma, train_size,
+                         seed=seed, p=p, scale=scale)
+        self.N = N
+        self.lam = lam
+        self.lambda_mode = lambda_mode
+        self.neg_frac = neg_frac
+        self.initial_A = initial_A
+
+        self.A = None
+        self.lambdas = None
+        self.Sigma_eps = None
+        self.M = None
+        self.N_eff = N
+
+    def _get_signs(self):
+        assert self.N is not None and self.N >= 1, "Provide N >= 1."
+        assert 0.0 <= self.lam <= 1.0, "lam must be in [0, 1]."
+
+        if self.lambda_mode == 'same':
+            return np.ones(self.N, dtype=np.float64)
+        elif self.lambda_mode == 'balanced':
+            n_pos = self.N // 2
+            return np.r_[np.ones(n_pos), -np.ones(self.N - n_pos)]
+        elif self.lambda_mode == 'imbalanced':
+            assert 0.0 < self.neg_frac < 1.0, "neg_frac must be in (0, 1)."
+            n_neg = max(1, int(round(self.neg_frac * self.N))) if self.N > 1 else 0
+            n_pos = self.N - n_neg
+            return np.r_[np.ones(n_pos), -np.ones(n_neg)]
+        else:
+            raise ValueError(f"Unknown lambda_mode: {self.lambda_mode}")
+
+    @staticmethod
+    def _companion_spectral_radius(A):
+        p, N, _ = A.shape
+        C = np.zeros((p * N, p * N), dtype=np.float64)
+        C[:N, :] = np.hstack([A[l] for l in range(p)])
+        if p > 1:
+            C[N:, :-N] = np.eye((p - 1) * N, dtype=np.float64)
+        return float(np.max(np.abs(np.linalg.eigvals(C))))
+
+    def _get_A(self, rho, signs):
+        if self.initial_A is not None:
+            A = np.asarray(self.initial_A, dtype=np.float64)
+            assert A.shape == (self.p, self.N, self.N), "initial_A must have shape (p, N, N)."
+        else:
+            base_mat = (
+                (1.0 - self.lam ** 2) * np.eye(self.N, dtype=np.float64)
+                + (self.lam ** 2 / self.N) * np.outer(signs, signs)
+            )
+            A = rho[:, None, None] * base_mat[None, :, :]
+
+        assert self._companion_spectral_radius(A) < 1.0, "VAR process is not stationary."
+        return A
+
+    def _simulate_var(self, A, lambdas, rng):
+        total = self.n + self.burn_in
+        u = rng.normal(0.0, self.sigma, size=(total, 1))
+        e = rng.normal(0.0, self.sigma, size=(total, self.N))
+        eps = u * lambdas[None, :] + np.sqrt(1.0 - lambdas[None, :] ** 2) * e
+
+        x = np.zeros((total, self.N), dtype=np.float64)
+        for t in range(self.p, total):
+            acc = eps[t].copy()
+            for l in range(self.p):
+                acc += A[l] @ x[t - 1 - l]
+            x[t] = acc
+
+        return x[self.burn_in:]                                             # (n, N)
+
+    def generate(self, dataset_type='R2'):
+        '''
+        Parameters
+        ----------
+        dataset_type : str, e.g. 'R2' (passed to Data_Generator._get_rho).
+
+        Returns
+        -------
+        X_train : (n_train_samples, T, N) float32
+        Y_train : (n_train_samples, S, N) float32
+        X_test  : (n_test_samples, T, N) float32
+        Y_test  : (n_test_samples, S, N) float32
+        '''
+        rng = np.random.default_rng(self.seed)
+        rho = self._get_rho(dataset_type, rng)
+        self.rho = rho
+
+        signs = self._get_signs()
+        lambdas = self.lam * signs
+        A = self._get_A(rho, signs)
+
+        self.A = A
+        self.lambdas = lambdas
+        self.Sigma_eps = (self.sigma ** 2) * (
+            np.outer(lambdas, lambdas) + np.diag(1.0 - lambdas ** 2)
+        )
+        self.N_eff = self.N
+
+        pos = (signs > 0).astype(np.float32)
+        neg = (signs < 0).astype(np.float32)
+        self.M = pos[:, None] if neg.sum() == 0 else np.column_stack([pos, neg])
+
+        series = self._simulate_var(A, lambdas, rng)                        # (n, N)
+
+        n_train = int(self.train_size * len(series))
+        embargo = self.T + self.S + 1
+
+        w = sliding_window_view(series, self.T + self.S, axis=0).transpose(0, 2, 1)
+        X = w[:, :self.T, :].astype("float32")                              # (samples, T, N)
+        Y = w[:, self.T:, :].astype("float32")                              # (samples, S, N)
+
+        split = n_train - self.T - self.S + 1
+        X_train, Y_train = X[:split], Y[:split]
+        X_test,  Y_test  = X[embargo + split:], Y[embargo + split:]
+
+        return X_train, Y_train, X_test, Y_test
+
