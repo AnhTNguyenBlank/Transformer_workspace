@@ -652,4 +652,4 @@ Because the DGP is a finite-order $\mathrm{VAR}(p)$ with $p = 5 \le T = 20$, `li
 * It is matching Ridge OLS estimator;
 * When there is a sign-mismatch, then pooling hurts.
 
-![Q3 Summary Grid](results_chronos_Q3/summary_Q3_1_grid.png)
+![Q3_1 Summary Grid](results_chronos_Q3_1/summary_Q3_1_grid.png)
