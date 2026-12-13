@@ -645,3 +645,11 @@ Learning-rate decay matters at large $n$: without it, Adam's noise floor can mak
 |**Speed**|`steps_per_execution=32`, `jit_compile=True`|
 
 Because the DGP is a finite-order $\mathrm{VAR}(p)$ with $p = 5 \le T = 20$, `linear` is well-specified and asymptotically achieves the Bayes-optimal MSE floor as $n \to \infty$, while its $(TN + 1)SN$ parameter count exposes finite-sample variance at large $N$ and small $n$ (e.g., $N = 50, n = 5{,}000$). Logging `mse_pos` and `mse_neg` separately alongside `mse_all` preserves the Q3 diagnostic for sign-mismatch penalties in the `balanced` and `imbalanced` regimes.
+
+### Results
+
+* Pooling helps in the case when all lambda equals (mode = same);
+* It is matching Ridge OLS estimator;
+* When there is a sign-mismatch, then pooling hurts.
+
+![Q3 Summary Grid](results_chronos_Q3/summary_Q3_1_grid.png)
