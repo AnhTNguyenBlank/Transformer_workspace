@@ -33,7 +33,7 @@ def build_parser():
     p.add_argument('--train_size', type=float, default=0.8)
     # model
     p.add_argument('--model', type=str, default='Chronos_2_standard',
-                   choices=['Chronos_2_standard', 'Chronos_2_pooling', 'linear'])
+                   choices=['Chronos_2_standard', 'Chronos_2_pooling', 'linear', 'linear_ridge'])
     p.add_argument('--n_blocks', type=int, default=1, help='number of (Time -> Group) blocks')
     p.add_argument('--n_heads', type=int, default=1, help='h')
     p.add_argument('--d_k', type=int, default=64)
@@ -71,6 +71,54 @@ def _fit_predict_linear_ols(X_train, Y_train, X_test):
     return y_pred, train_time_sec, int(W.size)
 
 
+def _fit_predict_linear_ridge(X_train, Y_train, X_test, val_split=0.1,
+                              alphas=None):
+    if alphas is None:
+        alphas = np.logspace(-1, 5, 13)
+
+    M_tr, T, N = X_train.shape
+    _, S, _ = Y_train.shape
+    M_te = X_test.shape[0]
+    d = T * N + 1
+
+    X_tr = X_train.reshape(M_tr, T * N).astype(np.float64)
+    Y_tr = Y_train.reshape(M_tr, S * N).astype(np.float64)
+    A_tr = np.c_[np.ones(M_tr, dtype=np.float64), X_tr]
+
+    # Chronological train/val split matching Keras validation_split
+    split = int(M_tr * (1.0 - val_split))
+    A_sub, Y_sub = A_tr[:split], Y_tr[:split]
+    A_val, Y_val = A_tr[split:], Y_tr[split:]
+
+    reg = np.eye(d, dtype=np.float64)
+    reg[0, 0] = 0.0  # do not penalize intercept
+
+    t0 = time.perf_counter()
+    AtA_sub = A_sub.T @ A_sub
+    AtY_sub = A_sub.T @ Y_sub
+
+    best_alpha = float(alphas[0])
+    best_val_mse = np.inf
+    for alpha in alphas:
+        W_cand = np.linalg.solve(AtA_sub + float(alpha) * reg, AtY_sub)
+        val_mse = float(np.mean((A_val @ W_cand - Y_val) ** 2))
+        if val_mse < best_val_mse:
+            best_val_mse = val_mse
+            best_alpha = float(alpha)
+
+    # Refit on full training split using selected alpha
+    AtA_full = A_tr.T @ A_tr
+    AtY_full = A_tr.T @ Y_tr
+    W = np.linalg.solve(AtA_full + best_alpha * reg, AtY_full)
+    train_time_sec = time.perf_counter() - t0
+
+    X_te = X_test.reshape(M_te, T * N).astype(np.float64)
+    A_te = np.c_[np.ones(M_te, dtype=np.float64), X_te]
+    y_pred = (A_te @ W).reshape(M_te, S, N).astype(np.float32)
+
+    return y_pred, train_time_sec, int(W.size), best_alpha
+
+
 def run(args):
     assert args.lookback % args.patch_len == 0, "lookback T must be divisible by patch_len L_p"
     batch_size = args.batch_size if args.batch_size is not None else min(1024, max(32, args.n_samples // 25))
@@ -93,8 +141,16 @@ def run(args):
     )
     X_train, Y_train, X_test, Y_test = gen.generate(args.ar_type)
 
+    ridge_alpha = None
     if args.model == 'linear':
         y_pred, train_time_sec, n_params = _fit_predict_linear_ols(X_train, Y_train, X_test)
+        epochs_run = 1
+        gpu_peak_mb = 0.0
+        cpu_rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 2)
+    elif args.model == 'linear_ridge':
+        y_pred, train_time_sec, n_params, ridge_alpha = _fit_predict_linear_ridge(
+            X_train, Y_train, X_test, val_split=args.val_split
+        )
         epochs_run = 1
         gpu_peak_mb = 0.0
         cpu_rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 2)
@@ -175,6 +231,7 @@ def run(args):
     else:
         mse_neg = None
 
+    is_linear = args.model in ('linear', 'linear_ridge')
     return {
         'case': args.case,
         'lambda_mode': args.lambda_mode,
@@ -186,8 +243,8 @@ def run(args):
         'n_samples': args.n_samples,
         'ar_type': args.ar_type,
         'model': args.model,
-        'n_blocks': 0 if args.model == 'linear' else args.n_blocks,
-        'n_heads': 0 if args.model == 'linear' else args.n_heads,
+        'n_blocks': 0 if is_linear else args.n_blocks,
+        'n_heads': 0 if is_linear else args.n_heads,
         'batch_size': batch_size,
         'epochs_run': epochs_run,
         'train_time_sec': train_time_sec,
@@ -199,6 +256,7 @@ def run(args):
         'mae_all': mae_all,
         'mae_focal': mae_focal,
         'n_params': n_params,
+        'ridge_alpha': ridge_alpha,
         'gpu_peak_mb': gpu_peak_mb,
         'cpu_rss_mb': cpu_rss_mb,
     }
