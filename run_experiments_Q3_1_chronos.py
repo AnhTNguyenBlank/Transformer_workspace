@@ -1,9 +1,12 @@
 import os
 import time
+import warnings
 import psutil
 import argparse
 import numpy as np
 import tensorflow as tf
+from sklearn.linear_model import Lasso
+from sklearn.exceptions import ConvergenceWarning
 
 from src.models import Chronos_2_rep
 from src.support import Data_Generator_chronos_VAR
@@ -33,7 +36,7 @@ def build_parser():
     p.add_argument('--train_size', type=float, default=0.8)
     # model
     p.add_argument('--model', type=str, default='Chronos_2_standard',
-                   choices=['Chronos_2_standard', 'Chronos_2_pooling', 'linear', 'linear_ridge'])
+                   choices=['Chronos_2_standard', 'Chronos_2_pooling', 'linear', 'linear_ridge', 'linear_lasso'])
     p.add_argument('--n_blocks', type=int, default=1, help='number of (Time -> Group) blocks')
     p.add_argument('--n_heads', type=int, default=1, help='h')
     p.add_argument('--d_k', type=int, default=64)
@@ -119,6 +122,56 @@ def _fit_predict_linear_ridge(X_train, Y_train, X_test, val_split=0.1,
     return y_pred, train_time_sec, int(W.size), best_alpha
 
 
+def _fit_predict_linear_lasso(X_train, Y_train, X_test, val_split=0.1,
+                              alphas=None, max_iter=2000, tol=1e-3):
+    if alphas is None:
+        alphas = np.logspace(-3, 0, 7)
+
+    M_tr, T, N = X_train.shape
+    _, S, _ = Y_train.shape
+    M_te = X_test.shape[0]
+
+    X_tr = X_train.reshape(M_tr, T * N).astype(np.float64)
+    Y_tr = Y_train.reshape(M_tr, S * N).astype(np.float64)
+    X_te = X_test.reshape(M_te, T * N).astype(np.float64)
+
+    # Chronological train/val split matching Keras validation_split
+    split = int(M_tr * (1.0 - val_split))
+    X_sub, Y_sub = X_tr[:split], Y_tr[:split]
+    X_val, Y_val = X_tr[split:], Y_tr[split:]
+
+    # Sort descending for warm-started coordinate descent
+    sorted_alphas = np.sort(np.asarray(alphas, dtype=np.float64))[::-1]
+
+    t0 = time.perf_counter()
+    best_alpha = float(sorted_alphas[0])
+    best_val_mse = np.inf
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        cand = Lasso(alpha=best_alpha, fit_intercept=True, precompute=True,
+                     max_iter=max_iter, tol=tol, warm_start=True)
+        for alpha in sorted_alphas:
+            cand.set_params(alpha=float(alpha))
+            cand.fit(X_sub, Y_sub)
+            val_pred = cand.predict(X_val).reshape(Y_val.shape)
+            val_mse = float(np.mean((val_pred - Y_val) ** 2))
+            if val_mse < best_val_mse:
+                best_val_mse = val_mse
+                best_alpha = float(alpha)
+
+        # Refit on full training split using selected alpha
+        model = Lasso(alpha=best_alpha, fit_intercept=True, precompute=True,
+                      max_iter=max_iter, tol=tol)
+        model.fit(X_tr, Y_tr)
+
+    train_time_sec = time.perf_counter() - t0
+
+    y_pred = model.predict(X_te).reshape(M_te, S, N).astype(np.float32)
+    n_params = int((T * N + 1) * (S * N))
+    return y_pred, train_time_sec, n_params, best_alpha
+
+
 def run(args):
     assert args.lookback % args.patch_len == 0, "lookback T must be divisible by patch_len L_p"
     batch_size = args.batch_size if args.batch_size is not None else min(1024, max(32, args.n_samples // 25))
@@ -142,6 +195,7 @@ def run(args):
     X_train, Y_train, X_test, Y_test = gen.generate(args.ar_type)
 
     ridge_alpha = None
+    lasso_alpha = None
     if args.model == 'linear':
         y_pred, train_time_sec, n_params = _fit_predict_linear_ols(X_train, Y_train, X_test)
         epochs_run = 1
@@ -149,6 +203,13 @@ def run(args):
         cpu_rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 2)
     elif args.model == 'linear_ridge':
         y_pred, train_time_sec, n_params, ridge_alpha = _fit_predict_linear_ridge(
+            X_train, Y_train, X_test, val_split=args.val_split
+        )
+        epochs_run = 1
+        gpu_peak_mb = 0.0
+        cpu_rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 2)
+    elif args.model == 'linear_lasso':
+        y_pred, train_time_sec, n_params, lasso_alpha = _fit_predict_linear_lasso(
             X_train, Y_train, X_test, val_split=args.val_split
         )
         epochs_run = 1
@@ -231,7 +292,7 @@ def run(args):
     else:
         mse_neg = None
 
-    is_linear = args.model in ('linear', 'linear_ridge')
+    is_linear = args.model in ('linear', 'linear_ridge', 'linear_lasso')
     return {
         'case': args.case,
         'lambda_mode': args.lambda_mode,
@@ -257,6 +318,7 @@ def run(args):
         'mae_focal': mae_focal,
         'n_params': n_params,
         'ridge_alpha': ridge_alpha,
+        'lasso_alpha': lasso_alpha,
         'gpu_peak_mb': gpu_peak_mb,
         'cpu_rss_mb': cpu_rss_mb,
     }
