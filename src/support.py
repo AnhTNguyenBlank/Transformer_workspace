@@ -702,3 +702,135 @@ class Data_Generator_chronos_VAR(Data_Generator):
 
         return X_train, Y_train, X_test, Y_test
 
+class Data_Generator_chronos_nonlinear:
+    """
+    Stationary nonlinear VAR(1) generator with rank-1 tanh cross-channel coupling:
+        X_t = alpha * X_{t-1} + (beta / N) * (s @ s.T) @ tanh(kappa * X_{t-1}) + eps_t
+    where s in {+1, -1}^N is determined by `lambda_mode` ('same', 'balanced', 'imbalanced').
+    Strict stationarity is guaranteed whenever |alpha| < 1 (for any N, beta, kappa).
+    """
+
+    def __init__(
+        self,
+        T: int = 10,
+        S: int = 1,
+        n: int = 1250,
+        burn_in: int = 2000,
+        sigma: float = 1.0,
+        train_size: float = 0.8,
+        N: int = 50,
+        alpha: float = 0.3,
+        beta: float = 0.5,
+        kappa: float = 1.0,
+        lambda_mode: str = "same",
+        neg_frac: float = 0.2,
+        lam: float = 0.0,
+        corr_eps: bool = False,
+        seed: int = 12345,
+    ):
+        if abs(alpha) >= 1.0:
+            raise ValueError(f"|alpha| must be < 1 for stationarity, got alpha={alpha}")
+        if lambda_mode not in ("same", "balanced", "imbalanced"):
+            raise ValueError(f"Unknown lambda_mode: {lambda_mode}")
+        if corr_eps and not (0.0 <= abs(lam) < 1.0):
+            raise ValueError(f"|lam| must be in [0, 1) when corr_eps=True, got lam={lam}")
+
+        self.T = T
+        self.S = S
+        self.n = n
+        self.burn_in = burn_in
+        self.sigma = sigma
+        self.train_size = train_size
+        self.N = N
+        self.alpha = alpha
+        self.beta = beta
+        self.kappa = kappa
+        self.lambda_mode = lambda_mode
+        self.neg_frac = neg_frac
+        self.lam = lam
+        self.corr_eps = corr_eps
+        self.seed = seed
+
+        self.s = self._build_signs()
+        self.Sigma_eps = self._build_sigma_eps()
+
+    def _build_signs(self) -> np.ndarray:
+        s = np.ones(self.N, dtype=np.float64)
+        if self.lambda_mode == "same":
+            return s
+        elif self.lambda_mode == "balanced":
+            n_neg = self.N // 2
+        else:  # 'imbalanced'
+            n_neg = int(round(self.N * self.neg_frac))
+        if n_neg > 0:
+            s[-n_neg:] = -1.0
+        return s
+
+    def _build_sigma_eps(self) -> np.ndarray:
+        if not self.corr_eps or self.lam == 0.0:
+            return (self.sigma ** 2) * np.eye(self.N, dtype=np.float64)
+        # Factor-correlated innovations with identical diagonal = sigma^2
+        return (self.sigma ** 2) * (
+            (1.0 - self.lam ** 2) * np.eye(self.N, dtype=np.float64)
+            + (self.lam ** 2) * np.outer(self.s, self.s)
+        )
+
+    def _sample_innovations(self, rng: np.random.Generator, total_steps: int) -> np.ndarray:
+        if not self.corr_eps or self.lam == 0.0:
+            return rng.normal(0.0, self.sigma, size=(total_steps, self.N))
+        # O(total_steps * N) factor draw matching Sigma_eps exactly
+        z = rng.normal(0.0, self.sigma, size=(total_steps, 1))
+        eta = rng.normal(0.0, self.sigma, size=(total_steps, self.N))
+        return self.lam * (z * self.s[None, :]) + np.sqrt(1.0 - self.lam ** 2) * eta
+
+    def simulate(self) -> np.ndarray:
+        """Simulate the full (n, N) series after burn-in."""
+        rng = np.random.default_rng(self.seed)
+        total_steps = self.burn_in + self.n
+        eps = self._sample_innovations(rng, total_steps)
+
+        X = np.zeros((total_steps, self.N), dtype=np.float64)
+        s = self.s
+        inv_N = 1.0 / self.N
+
+        for t in range(1, total_steps):
+            x_prev = X[t - 1]
+            # f_{t-1} = (1/N) * sum_l s_l * tanh(kappa * x_{t-1, l})
+            f_prev = inv_N * np.dot(s, np.tanh(self.kappa * x_prev))
+            X[t] = self.alpha * x_prev + self.beta * f_prev * s + eps[t]
+
+        return X[self.burn_in:]
+
+    def generate(self, ar_type=None):
+        """
+        Return (X_tr, Y_tr, X_te, Y_te) with shapes:
+            X_*: (M_*, T, N),  Y_*: (M_*, S, N)
+        `ar_type` is accepted for drop-in compatibility with Data_Generator_chronos_VAR.
+        """
+        series = self.simulate()
+        M_tot = self.n - self.T - self.S + 1
+        embargo = self.T + self.S + 1
+        M_tr = int(M_tot * self.train_size)
+        te_start = M_tr + embargo
+
+        if te_start >= M_tot:
+            raise ValueError(
+                f"Not enough samples after embargo: M_tot={M_tot}, M_tr={M_tr}, embargo={embargo}"
+            )
+
+        X_all = np.empty((M_tot, self.T, self.N), dtype=np.float64)
+        Y_all = np.empty((M_tot, self.S, self.N), dtype=np.float64)
+        for i in range(M_tot):
+            X_all[i] = series[i : i + self.T]
+            Y_all[i] = series[i + self.T : i + self.T + self.S]
+
+        X_tr, Y_tr = X_all[:M_tr], Y_all[:M_tr]
+        X_te, Y_te = X_all[te_start:], Y_all[te_start:]
+        return X_tr, Y_tr, X_te, Y_te
+
+    def oracle_predict_one_step(self, X: np.ndarray) -> np.ndarray:
+        """Exact Bayes-optimal 1-step forecast E[X_t | X_{t-1}] for X of shape (M, T, N)."""
+        x_last = X[:, -1, :]  # (M, N)
+        f_last = np.tanh(self.kappa * x_last) @ self.s / self.N  # (M,)
+        y_hat = self.alpha * x_last + self.beta * f_last[:, None] * self.s[None, :]
+        return y_hat[:, None, :]  # (M, 1, N)
