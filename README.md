@@ -585,14 +585,14 @@ Learning-rate decay matters at large $n$: without it, Adam's noise floor can mak
 |**Factor**|**Values**|
 |---|---|
 |**Data regime (`case`)**|`dependent` ($\mathrm{VAR}(p)$ via `Data_Generator_chronos_VAR`; parameters $N$, `lam`, `lambda_mode`, `neg_frac`)|
-|**AR type (`ar_type`)**|`R2` (base lag coefficients $\rho_{1:p}$, $p = 5$)|
+|**AR type (`ar_type`)**|`R2` (base lag coefficients $\rho_{1:p}$, $p = 1$)|
 |**Sign / loading regime (`lambda_mode`)**|`same` (all $+1$); `balanced` ($50\%\, +1 / 50\%\, -1$); `imbalanced` ($80\%\, +1 / 20\%\, -1$, `neg_frac` $= 0.2$)|
 |**Coupling magnitude (`lam`)**|$\lambda = 0.75$|
-|**Covariate count ($N$)**|$N \in \{10, 50\}$ (even and divisible by $5$ for exact `balanced` and `imbalanced` splits)|
-|**Window / patching**|Lookback $T = 20$, patch length $L_p = 5$ ($P = T / L_p = 4$), horizon $S = 3$|
+|**Covariate count ($N$)**|$N \in \{10, 20, 50\}$ (even and divisible by $5$ for exact `balanced` and `imbalanced` splits)|
+|**Window / patching**|Lookback $T = {10, 20, 50}$, patch length $L_p = 5$ ($P = T / L_p = 4$), horizon $S = 1$|
 |**Data seed**|`12345`, `56789`, `12`|
 |**Init seed**|`0`, `1`, `2` (`Chronos_2_*`); `0` (`linear`, deterministic)|
-|**Series length** $n$|`5,000`; `10,000`; `50,000`|
+|**Series length** $n$|`500`; `1000`; `5,000`; `10,000`; `50,000`|
 |**Model**|`Chronos_2_standard`, `Chronos_2_pooling`, `linear`|
 |**Model configs**|`1` block; `1` / `3` attention heads (`Chronos_2_*`); `n_blocks = 0`, `n_heads = 0` (`linear`)|
 
@@ -648,8 +648,8 @@ Because the DGP is a finite-order $\mathrm{VAR}(p)$ with $p = 5 \le T = 20$, `li
 
 ### Results
 
-* Pooling helps in the case when all lambda equals (mode = same);
-* It is matching Ridge OLS estimator;
-* When there is a sign-mismatch, then pooling hurts.
+* Pooling helps in all cases where n is small;
+* It is matching Ridge/ LASSO OLS estimator;
+* The results extend to non-linear DGP.
 
-![Q3_1 Summary Grid](results_chronos_Q3_1/summary_Q3_1_grid.png)
+![Q3_1 Summary Grid](results_chronos_Q3_1/summary_Q3_2_heatmap_gap.png)
